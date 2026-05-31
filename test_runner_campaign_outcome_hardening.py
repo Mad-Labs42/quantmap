@@ -525,6 +525,56 @@ def test_runner_primary_report_failure_preserves_measurement_verdict(
     assert rm.failure_remediation and "Review logs" in rm.failure_remediation
 
 
+def test_runner_post_report_finalization_failure_preserves_primary_report_truth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finalization failures after primary report success must not become report failures."""
+    con = _minimal_run_campaign_env(tmp_path, monkeypatch)
+    _setup_valid_winner_evidence(monkeypatch)
+    monkeypatch.setattr(
+        "src.report.generate_report",
+        lambda *_a, **_k: tmp_path / FILENAME_CAMPAIGN_SUMMARY,
+    )
+
+    def _bundle_status_fails(*_a: object, **_k: object) -> str:
+        raise RuntimeError("artifact bundle status unavailable")
+
+    monkeypatch.setattr(
+        "src.trust_identity.summarize_report_artifact_status",
+        _bundle_status_fails,
+    )
+    captured_models = _capture_read_models(monkeypatch, con)
+
+    runner.run_campaign(
+        campaign_id="test_camp",
+        dry_run=False,
+        yolo_mode=False,
+        baseline_path=tmp_path / "baseline.yaml",
+    )
+
+    assert captured_models
+    rm = captured_models[-1]
+    assert rm.outcome_kind == CampaignOutcomeKind.PARTIAL
+    assert rm.show_next_actions
+    assert rm.report_generation_ok is True
+    assert rm.failure_cause == "Report bundle partially generated (secondary artifacts)."
+    assert rm.failure_remediation and "primary report remain valid" in rm.failure_remediation
+
+    with sqlite3.connect(tmp_path / "db" / "lab.sqlite") as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """
+            SELECT report_status, report_failure_reason
+            FROM campaigns
+            WHERE id='test_camp'
+            """
+        ).fetchone()
+
+    assert row is not None
+    assert row["report_status"] == "partial"
+    assert row["report_failure_reason"] == "artifact bundle status unavailable"
+
+
 def test_keyboard_interrupt_exits_130_not_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
