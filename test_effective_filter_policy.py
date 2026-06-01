@@ -325,6 +325,22 @@ def test_custom_plus_yaml_override_stacks_correctly() -> None:
     assert policy2["effective_filters"]["min_valid_warm_count"] == 2  # YAML wins
 
 
+def test_yaml_matching_execution_mode_does_not_take_final_authority() -> None:
+    from src.effective_filter_policy import build_effective_filter_policy, build_override_layers
+
+    layers = build_override_layers(_CUSTOM_RUN_PLAN_SNAP, {"min_valid_warm_count": 1.0})
+    policy = build_effective_filter_policy(_BASE_GATES, _BASE_SOURCE, layers)
+
+    assert policy["effective_filters"]["min_valid_warm_count"] == 1.0
+    assert policy["changed_filter_keys"] == ["min_valid_warm_count"]
+    assert policy["final_policy_authority"] == "execution_mode"
+    assert policy["authority_chain"] == [
+        "methodology_profile",
+        "execution_mode",
+        "campaign_yaml",
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Scoring confirmation
 # ---------------------------------------------------------------------------
@@ -412,6 +428,22 @@ def test_legacy_reconstructed_yaml_adds_campaign_override_modifier() -> None:
 
     assert "campaign_override" in proj["policy_modifiers"]
     assert proj["effective_filters"]["max_outliers"] == 5
+
+
+def test_legacy_reconstructed_yaml_matching_run_plan_is_not_campaign_override() -> None:
+    from src.effective_filter_policy import project_legacy_filter_policy
+
+    methodology = {"gates": dict(_BASE_GATES), "capture_quality": "complete"}
+    run_plan = {"run_mode": "custom", "filter_overrides": {"min_valid_warm_count": 1.0}}
+    campaign_yaml = {"elimination_overrides": {"min_valid_warm_count": 1.0}}
+    proj = project_legacy_filter_policy(methodology, run_plan, campaign_yaml)
+
+    assert proj["effective_filters"]["min_valid_warm_count"] == 1.0
+    assert proj["changed_filter_keys"] == ["min_valid_warm_count"]
+    assert proj["policy_modifiers"] == []
+    assert proj["final_policy_authority"] == "legacy_reader"
+    assert "campaign_yaml" not in proj["authority_chain"]
+    assert "campaign YAML elimination_overrides applied" not in proj["legacy_reader"]["notes"]
 
 
 # ---------------------------------------------------------------------------
