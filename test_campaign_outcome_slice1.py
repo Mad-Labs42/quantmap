@@ -117,6 +117,26 @@ def test_abort_maps_to_aborted():
     assert out.report_ok is None
 
 
+def test_post_measurement_interrupt_preserves_measurement_truth():
+    inp = CampaignOutcomeInputs(
+        campaign_id="c",
+        effective_campaign_id="c",
+        post_measurement_interrupted=True,
+        scoring_completed=False,
+        report_ok=None,
+        analysis_status="skipped",
+        report_status="skipped",
+        evidence=_base_evidence(),
+    )
+    out = outcome_evaluate.evaluate_campaign_outcome(inp)
+    assert out.outcome_kind == CampaignOutcomeKind.ABORTED
+    assert out.abort == AbortReason.USER_INTERRUPT
+    assert out.measurement == MeasurementPhaseVerdict.SUCCEEDED
+    assert out.post_run == PostRunVerdict.ANALYSIS_SKIPPED
+    assert out.report_ok is None
+    assert not out.allows_success_style_review
+
+
 @pytest.mark.parametrize(
     ("flag_name", "abort_reason"),
     [
