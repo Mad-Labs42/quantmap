@@ -55,6 +55,20 @@ def evaluate_campaign_outcome(inputs: CampaignOutcomeInputs) -> CampaignOutcome:
             report_ok=None,
         )
 
+    if inputs.post_measurement_interrupted:
+        measurement, measurement_failure_domain = _measurement_domain(inputs)
+        post_run = _post_run_verdict(inputs)
+        return _finalize(
+            inputs,
+            outcome_kind=CampaignOutcomeKind.ABORTED,
+            measurement=measurement,
+            post_run=post_run,
+            failure_domain=measurement_failure_domain or FailureDomain.POST_RUN_PIPELINE,
+            failure_detail="Interrupted by user during post-measurement finalization.",
+            abort=AbortReason.USER_INTERRUPT,
+            report_ok=None,
+        )
+
     if inputs.telemetry_aborted_before_db:
         return _finalize(
             inputs,

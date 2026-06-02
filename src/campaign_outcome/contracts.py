@@ -127,6 +127,7 @@ class CampaignOutcomeInputs:
     report_status: str | None = None
     failure_reason: str | None = None
     user_interrupted: bool = False
+    post_measurement_interrupted: bool = False
     telemetry_aborted_before_db: bool = False
     backend_policy_blocked: bool = False
     fatal_exception_during_measurement: bool = False

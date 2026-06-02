@@ -525,6 +525,46 @@ def test_runner_primary_report_failure_preserves_measurement_verdict(
     assert rm.failure_remediation and "Review logs" in rm.failure_remediation
 
 
+def test_runner_analysis_failure_does_not_show_report_generation_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If scoring fails before reports are attempted, the UI must not claim report failure."""
+    con = _minimal_run_campaign_env(tmp_path, monkeypatch)
+    _setup_valid_winner_evidence(monkeypatch)
+
+    def _score_fail(*_a: object, **_k: object) -> dict[str, object]:
+        raise RuntimeError("scorer exploded before report generation")
+
+    monkeypatch.setattr("src.score.score_campaign", _score_fail)
+    captured_models = _capture_read_models(monkeypatch, con)
+
+    with pytest.raises(SystemExit) as exc:
+        runner.run_campaign(
+            campaign_id="test_camp",
+            dry_run=False,
+            yolo_mode=False,
+            baseline_path=tmp_path / "baseline.yaml",
+        )
+
+    assert exc.value.code == 1
+    assert captured_models
+    rm = captured_models[-1]
+    assert rm.outcome_kind == CampaignOutcomeKind.FAILED
+    assert rm.report_generation_ok is None
+    buf = con.file
+    if hasattr(buf, "getvalue"):
+        out = buf.getvalue()
+        assert "Post-campaign analysis failed" in out
+        assert "Report generation: FAILED" not in out
+
+    db_path = tmp_path / "db" / "lab.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT analysis_status, report_status FROM campaigns WHERE id='test_camp'"
+        ).fetchone()
+    assert row == ("failed", "skipped")
+
+
 def test_keyboard_interrupt_exits_130_not_success(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -584,6 +624,60 @@ def test_keyboard_interrupt_exits_130_not_success(
         out = buf.getvalue()
         assert "--resume" in out or "resume" in out.lower()
         assert "Report generation: FAILED" not in out
+
+
+def test_post_measurement_keyboard_interrupt_exits_130_not_raw_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ctrl+C during analysis closeout renders an aborted review and fixes DB status."""
+    con = _minimal_run_campaign_env(tmp_path, monkeypatch)
+    _setup_valid_winner_evidence(monkeypatch)
+
+    def _score_interrupt(*_a: object, **_k: object) -> dict[str, object]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("src.score.score_campaign", _score_interrupt)
+
+    outcome_calls: list[CampaignOutcomeInputs] = []
+    _real_eval = runner.evaluate_campaign_outcome
+
+    def _wrap_eval(inp: CampaignOutcomeInputs) -> CampaignOutcome:
+        outcome_calls.append(inp)
+        return _real_eval(inp)
+
+    monkeypatch.setattr(runner, "evaluate_campaign_outcome", _wrap_eval)
+    captured_models = _capture_read_models(monkeypatch, con)
+
+    with pytest.raises(SystemExit) as exc:
+        runner.run_campaign(
+            campaign_id="test_camp",
+            dry_run=False,
+            yolo_mode=False,
+            baseline_path=tmp_path / "baseline.yaml",
+        )
+
+    assert exc.value.code == 130
+    assert outcome_calls
+    assert outcome_calls[-1].post_measurement_interrupted is True
+    assert outcome_calls[-1].user_interrupted is False
+    assert outcome_calls[-1].report_ok is None
+    assert captured_models
+    rm = captured_models[-1]
+    assert rm.outcome_kind == CampaignOutcomeKind.ABORTED
+    assert rm.report_generation_ok is None
+    assert not rm.show_next_actions
+    buf = con.file
+    if hasattr(buf, "getvalue"):
+        out = buf.getvalue()
+        assert "Interrupted during post-measurement finalization" in out
+        assert "Report generation: FAILED" not in out
+
+    db_path = tmp_path / "db" / "lab.sqlite"
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT status, analysis_status, report_status FROM campaigns WHERE id='test_camp'"
+        ).fetchone()
+    assert row == ("aborted", "skipped", "skipped")
 
 
 def test_keyboard_interrupt_exits_130_when_finalize_raises(

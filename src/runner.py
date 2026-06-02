@@ -1189,6 +1189,7 @@ def _build_campaign_outcome_inputs(  # NOSONAR
     measurement_evidence: CampaignEvidenceSummary,
     measurement_hints: dict[str, Any],
     user_interrupted: bool = False,
+    post_measurement_interrupted: bool = False,
     telemetry_aborted_before_db: bool = False,
     backend_policy_blocked: bool = False,
     fatal_exception_during_measurement: bool = False,
@@ -1247,6 +1248,7 @@ def _build_campaign_outcome_inputs(  # NOSONAR
         report_status=_camp_report,
         failure_reason=_camp_failure_reason,
         user_interrupted=user_interrupted,
+        post_measurement_interrupted=post_measurement_interrupted,
         telemetry_aborted_before_db=telemetry_aborted_before_db,
         backend_policy_blocked=backend_policy_blocked,
         fatal_exception_during_measurement=fatal_exception_during_measurement,
@@ -3184,10 +3186,11 @@ def run_campaign(
     # (not raw report_ok alone); report_ok remains evidence for the evaluator only.
     failure_cause = None
     failure_remediation = None
-    report_ok = False
+    report_ok: bool | None = None
     v2_ok = False
     meta_ok = False
     analysis_ok = False
+    primary_report_started = False
     _winner_config_id: str | None = None
     _winner_tg: float | None = None
     _configs_total: int | None = None
@@ -3340,6 +3343,7 @@ def run_campaign(
             )
 
         with console.status("Generating artifacts..."):
+            primary_report_started = True
             generate_report(
                 effective_campaign_id,
                 _eff_db_path,
@@ -3434,6 +3438,138 @@ def run_campaign(
             )
             _status_conn.commit()
 
+    except KeyboardInterrupt as exc:
+        logger.warning(
+            "Campaign %s interrupted during post-measurement finalization",
+            effective_campaign_id,
+        )
+        console.print(
+            "\n[yellow]Interrupted during post-measurement finalization. "
+            "Measurement data is saved; retry analysis/reporting with rescore.[/yellow]"
+        )
+        failure_cause = "Interrupted by user during post-measurement finalization."
+        failure_remediation = (
+            f"Run 'quantmap rescore {effective_campaign_id}' to retry analysis/reporting."
+        )
+        try:
+            with get_connection(_eff_db_path) as _status_conn:
+                now_status = datetime.now(timezone.utc).isoformat()
+                if analysis_ok:
+                    _status_conn.execute(
+                        """
+                        UPDATE campaigns
+                        SET status='aborted',
+                            failed_at=?,
+                            failure_reason=?,
+                            report_status=?,
+                            report_failed_at=?,
+                            report_failure_reason=?,
+                            status_model_version=1
+                        WHERE id=?
+                        """,
+                        (
+                            now_status,
+                            failure_cause,
+                            "partial" if report_ok is True else "skipped",
+                            now_status,
+                            failure_cause,
+                            effective_campaign_id,
+                        ),
+                    )
+                else:
+                    _status_conn.execute(
+                        """
+                        UPDATE campaigns
+                        SET status='aborted',
+                            failed_at=?,
+                            failure_reason=?,
+                            analysis_status='skipped',
+                            analysis_failed_at=?,
+                            analysis_failure_reason=?,
+                            report_status='skipped',
+                            report_failed_at=?,
+                            report_failure_reason=?,
+                            status_model_version=1
+                        WHERE id=?
+                        """,
+                        (
+                            now_status,
+                            failure_cause,
+                            now_status,
+                            failure_cause,
+                            now_status,
+                            failure_cause,
+                            effective_campaign_id,
+                        ),
+                    )
+                _status_conn.commit()
+        except Exception as _recovery_exc:
+            logger.error(
+                "Could not persist post-measurement interrupt status "
+                "(non-fatal recovery write failed): %s",
+                _recovery_exc,
+                exc_info=True,
+            )
+
+        try:
+            _evidence_for_outcome = dataclasses.replace(
+                measurement_evidence,
+                rankable_config_count=(_configs_valid if analysis_ok else None),
+                winner_present=_winner_config_id is not None,
+            )
+            _outcome_inputs = _build_campaign_outcome_inputs(
+                campaign_id=campaign_id,
+                effective_campaign_id=effective_campaign_id,
+                db_path=_eff_db_path,
+                measurement_evidence=_evidence_for_outcome,
+                measurement_hints=measurement_hints,
+                post_measurement_interrupted=True,
+                scoring_completed=analysis_ok,
+                passing_count=_configs_valid if _configs_valid is not None else 0,
+                eliminated_count=(
+                    _configs_eliminated if _configs_eliminated is not None else 0
+                ),
+                unrankable_count=0,
+                winner_config_id=_winner_config_id,
+                report_ok=None,
+                run_reports_ok=v2_ok,
+                metadata_ok=meta_ok,
+            )
+            _campaign_outcome = evaluate_campaign_outcome(_outcome_inputs)
+            _review_read_model = project_final_review(
+                _campaign_outcome,
+                metrics=FinalReviewMetricsSnapshot(
+                    winner_config_id=_winner_config_id,
+                    winner_tg=_winner_tg,
+                    configs_total=_configs_total,
+                    configs_valid=_configs_valid,
+                    configs_eliminated=_configs_eliminated,
+                    run_mode=run_plan.run_mode if run_plan else None,
+                    elapsed_seconds=time.monotonic() - _run_start_time,
+                ),
+                runner_failure_cause=failure_cause,
+                runner_failure_remediation=failure_remediation,
+            )
+            _render_campaign_post_run_review_screen(
+                effective_campaign_id=effective_campaign_id,
+                read_model=_review_read_model,
+                lab_root=_effective_lab_root,
+                model_identity=model_identity,
+                db_path=_eff_db_path,
+                yolo_mode=yolo_mode,
+                artifact_ok_map={
+                    ARTIFACT_CAMPAIGN_SUMMARY: report_ok,
+                    ARTIFACT_RUN_REPORTS: v2_ok,
+                    ARTIFACT_METADATA: meta_ok,
+                },
+            )
+        except Exception as _render_exc:
+            logger.exception(
+                "Post-measurement interrupt final-review rendering failed"
+            )
+            raise SystemExit(130) from _render_exc
+        raise SystemExit(130) from exc
+
     except Exception as exc:
         if report_ok is True:
             # Primary report was generated successfully; the exception came
@@ -3447,6 +3583,7 @@ def run_campaign(
             failure_cause = "Post-report finalization failed; primary report was generated successfully."
             failure_remediation = "Review logs and lab artifacts; measurement data and the primary report remain valid."
         elif analysis_ok:
+            report_ok = False if primary_report_started else None
             logger.error("Report/export generation failed: %s", exc, exc_info=True)
             failure_cause = "Report/export generation failed."
             failure_remediation = "Review logs and lab artifacts; measurement data may remain valid in the database."
@@ -3473,17 +3610,30 @@ def run_campaign(
                         (now_status, str(exc), effective_campaign_id),
                     )
                 elif analysis_ok:
-                    _status_conn.execute(
-                        """
-                        UPDATE campaigns
-                        SET report_status='failed',
-                            report_failed_at=?,
-                            report_failure_reason=?,
-                            status_model_version=1
-                        WHERE id=?
-                        """,
-                        (now_status, str(exc), effective_campaign_id),
-                    )
+                    if report_ok is False:
+                        _status_conn.execute(
+                            """
+                            UPDATE campaigns
+                            SET report_status='failed',
+                                report_failed_at=?,
+                                report_failure_reason=?,
+                                status_model_version=1
+                            WHERE id=?
+                            """,
+                            (now_status, str(exc), effective_campaign_id),
+                        )
+                    else:
+                        _status_conn.execute(
+                            """
+                            UPDATE campaigns
+                            SET report_status='skipped',
+                                report_failed_at=?,
+                                report_failure_reason=?,
+                                status_model_version=1
+                            WHERE id=?
+                            """,
+                            (now_status, str(exc), effective_campaign_id),
+                        )
                 else:
                     _status_conn.execute(
                         """
