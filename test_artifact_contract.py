@@ -313,6 +313,53 @@ def test_trust_identity_artifact_completeness(tmp_path):
     )
 
 
+def test_artifact_registry_latest_row_controls_bundle_status(tmp_path):
+    """Historical duplicate rows must not mask a newer incomplete artifact state."""
+    from src.artifact_registry import load_artifact_rows_by_type
+    from src.db import init_db, get_connection
+    from src.trust_identity import summarize_report_artifact_status
+
+    db_path = tmp_path / "lab.sqlite"
+    init_db(db_path)
+    campaign_id = "registry_history_C01"
+
+    def add_artifact(artifact_type: str, status: str, created_at: str) -> None:
+        with get_connection(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO artifacts (
+                    campaign_id, artifact_type, path, sha256, created_at, status,
+                    producer, error_message, updated_at, verification_source
+                )
+                VALUES (?, ?, ?, NULL, ?, ?, 'test.history', NULL, ?, 'test')
+                """,
+                (
+                    campaign_id,
+                    artifact_type,
+                    str(tmp_path / f"{artifact_type}-{created_at}.artifact"),
+                    created_at,
+                    status,
+                    created_at,
+                ),
+            )
+            conn.commit()
+
+    for artifact_type in (
+        ARTIFACT_CAMPAIGN_SUMMARY,
+        ARTIFACT_RUN_REPORTS,
+        ARTIFACT_RAW_TELEMETRY,
+    ):
+        add_artifact(artifact_type, "complete", "2026-04-29T00:00:00Z")
+
+    add_artifact(ARTIFACT_METADATA, "complete", "2026-04-29T00:00:00Z")
+    add_artifact(ARTIFACT_METADATA, "missing", "2026-04-30T00:00:00Z")
+
+    rows_by_type = load_artifact_rows_by_type(campaign_id, db_path)
+
+    assert rows_by_type[ARTIFACT_METADATA]["status"] == "missing"
+    assert summarize_report_artifact_status(campaign_id, db_path) == "partial"
+
+
 def test_artifact_registry_streaming_sha256_matches_expected(tmp_path, monkeypatch):
     """The registry hash helper must stream file contents and avoid Path.read_bytes()."""
     from src import artifact_registry
